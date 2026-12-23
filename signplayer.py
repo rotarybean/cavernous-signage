@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-signplayer.py -- M1 draft for the Cave RGB LED sign (cavernous-signage).
+signplayer.py -- M1 for the Cave RGB LED sign (cavernous-signage).
 
 Runs on the airgapped Windows XP sign controller under Python 2.7.
 
@@ -11,8 +11,9 @@ M1 scope (this file):
   - 112x48 borderless topmost display window at a saved position
   - Placement gizmo: a separate small control window (NEVER overlapping the
     112x48 region, or it would show on the sign) with:
-        * X / Y text entry  -> exact pixel placement
-        * Arrow keys        -> 1 px nudge
+        * X / Y text entry  -> exact pixel placement (Enter to apply)
+        * Arrow keys        -> 1 px nudge (when an entry box is focused,
+                               arrows go to the caret instead)
         * Slow-drag mouse   -> crawl the window into place
         * Test pattern mode -> color bars to verify the physical sign
           matches the on-screen region 1:1
@@ -25,9 +26,8 @@ Design constraints honored:
   - Force 96 DPI awareness so pixel coordinates are literal
   - All state in plain files (signplayer.ini, queue.json) for easy migration
 
-NOTE: This is a first-cut draft. It is written to be readable and correct in
-structure; the Win32 message loop and GDI blitting are the parts to validate
-on the actual XP box during M1.
+NOTE: First-cut draft. The Win32 message loop, child controls, and GDI
+blitting need validation on the actual XP box during M1.
 """
 
 import ctypes
@@ -48,7 +48,15 @@ user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
 
 WS_POPUP = 0x80000000
+WS_CHILD = 0x40000000
 WS_VISIBLE = 0x10000000
+WS_BORDER = 0x00800000
+WS_TABSTOP = 0x00010000
+WS_GROUP = 0x00020000
+ES_NUMBER = 0x2000
+SS_CENTER = 0x0001
+BS_PUSHBUTTON = 0x0000
+
 HWND_TOPMOST = -1
 SWP_NOMOVE = 0x0002
 SWP_NOSIZE = 0x0001
@@ -61,11 +69,27 @@ WM_KEYDOWN = 0x0100
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
 WM_MOUSEMOVE = 0x0200
+WM_COMMAND = 0x0111
+WM_GETDLGCODE = 0x0087
 
 VK_LEFT = 0x25
 VK_RIGHT = 0x27
 VK_UP = 0x26
 VK_DOWN = 0x28
+VK_RETURN = 0x0D
+VK_TAB = 0x09
+
+DLGC_WANTARROWS = 0x0001
+DLGC_WANTCHARS = 0x0080
+
+# Child control IDs
+ID_EDIT_X = 1001
+ID_EDIT_Y = 1002
+ID_BTN_SAVE = 1003
+ID_BTN_TEST = 1004
+
+EDIT_CLASS = "EDIT"
+BUTTON_CLASS = "BUTTON"
 
 
 class POINT(ctypes.Structure):
@@ -127,6 +151,12 @@ def _register(hinstance, name, proc):
     wc.lpszClassName = name
     wc.hIconSm = None
     user32.RegisterClassEx(ctypes.byref(wc))
+
+
+def _make_child(parent, cls, text, style, x, y, w, h, cid):
+    return user32.CreateWindowEx(
+        0, cls, text, style | WS_CHILD | WS_VISIBLE,
+        x, y, w, h, parent, None, None, None)
 
 
 # --------------------------------------------------------------------------
@@ -253,8 +283,8 @@ class DisplayWindow(object):
 
     def _draw_image(self, hdc):
         # M1: minimal placeholder. Full queue/PIL/GIF rendering lands in
-        # M3. Fill with a marker color so the window is never blank during
-        # placement testing.
+        # M2/M3. Fill with a marker color so the window is never blank
+        # during placement testing.
         fill_rect(hdc, 0, 0, REGION_W, REGION_H, 0x00101010)
 
 
@@ -276,19 +306,27 @@ def _display_proc(hwnd, msg, wparam, lparam):
 # --------------------------------------------------------------------------
 
 CTRL_W = 220
-CTRL_H = 120
+CTRL_H = 130
 
 
 class ControlWindow(object):
     """Small helper window for placement. Must never overlap the display
-    region, so we dock it just below (or above) the display window."""
+    region, so we dock it just below (or above) the display window.
+
+    Child controls: X entry, Y entry, Save button, Test-pattern toggle.
+    Dragging anywhere on the window body (not on a child) moves the display
+    window at low speed. Arrow keys nudge by 1px unless an entry box has
+    focus (then they go to the caret)."""
 
     def __init__(self, display):
         self.display = display
         self.hwnd = None
+        self.edit_x = None
+        self.edit_y = None
         self.dragging = False
         self.drag_start_cursor = None
         self.drag_start_win = None
+        self.test_pattern = True
 
     def create(self, hinstance):
         cls_name = "CavernousSignControl"
@@ -300,7 +338,30 @@ class ControlWindow(object):
         user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
         _wnd_map[self.hwnd] = self
+        self._make_children()
+        self.sync_fields()
         return self.hwnd
+
+    def _make_children(self):
+        # Layout: [X: ___] [Y: ___] / [Save Position] [Test Pattern]
+        self.edit_x = _make_child(
+            self.hwnd, EDIT_CLASS, str(self.display.cfg.x),
+            WS_BORDER | ES_NUMBER | WS_TABSTOP | WS_GROUP,
+            10, 10, 60, 22, ID_EDIT_X)
+        self.edit_y = _make_child(
+            self.hwnd, EDIT_CLASS, str(self.display.cfg.y),
+            WS_BORDER | ES_NUMBER | WS_TABSTOP,
+            90, 10, 60, 22, ID_EDIT_Y)
+        _make_child(
+            self.hwnd, BUTTON_CLASS, "Save Position",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            10, 45, 100, 26, ID_BTN_SAVE)
+        _make_child(
+            self.hwnd, BUTTON_CLASS, "Test: ON",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            115, 45, 95, 26, ID_BTN_TEST)
+        # Focus the X entry so arrow keys go to the caret immediately
+        user32.SetFocus(self.edit_x)
 
     def _dock_position(self):
         d = self.display
@@ -310,6 +371,42 @@ class ControlWindow(object):
         if below_y + CTRL_H < 768:
             return d.cfg.x, below_y
         return d.cfg.x, max(0, above_y)
+
+    def sync_fields(self):
+        """Push current position into the X/Y entry boxes."""
+        if self.edit_x:
+            user32.SetWindowText(self.edit_x, str(self.display.cfg.x))
+        if self.edit_y:
+            user32.SetWindowText(self.edit_y, str(self.display.cfg.y))
+
+    def _entry_text(self, hwnd):
+        n = user32.GetWindowTextLength(hwnd) + 1
+        buf = ctypes.create_string_buffer(n)
+        user32.GetWindowText(hwnd, buf, n)
+        try:
+            return int(buf.value)
+        except ValueError:
+            return None
+
+    def apply_entries(self):
+        """Read X/Y entry boxes and move the display window there."""
+        x = self._entry_text(self.edit_x)
+        y = self._entry_text(self.edit_y)
+        if x is not None and y is not None:
+            self.display.move_to(x, y)
+
+    def on_command(self, cid):
+        if cid == ID_BTN_SAVE:
+            self.display.cfg.save()
+        elif cid == ID_BTN_TEST:
+            self.test_pattern = not self.test_pattern
+            self.display.set_test_pattern(self.test_pattern)
+            user32.SetWindowText(self._btn_test,
+                                 "Test: ON" if self.test_pattern
+                                 else "Test: OFF")
+        elif cid in (ID_EDIT_X, ID_EDIT_Y):
+            # Enter in an entry box applies the position
+            self.apply_entries()
 
     def on_mouse_down(self):
         self.dragging = True
@@ -326,11 +423,16 @@ class ControlWindow(object):
         nx = wx + (cx - sx) // 4
         ny = wy + (cy - sy) // 4
         self.display.move_to(nx, ny)
+        self.sync_fields()
 
     def on_mouse_up(self):
         self.dragging = False
 
     def on_key(self, vk):
+        """Arrow-key nudge — only when focus is NOT in an entry box."""
+        focus = user32.GetFocus()
+        if focus == self.edit_x or focus == self.edit_y:
+            return  # let the entry handle its own caret keys
         d = self.display
         if vk == VK_LEFT:
             d.nudge(-1, 0)
@@ -340,15 +442,17 @@ class ControlWindow(object):
             d.nudge(0, -1)
         elif vk == VK_DOWN:
             d.nudge(0, 1)
-
-    def save_position(self):
-        self.display.cfg.save()
+        self.sync_fields()
 
 
 def _control_proc(hwnd, msg, wparam, lparam):
     win = _wnd_map.get(hwnd)
     if win is None:
         return user32.DefWindowProc(hwnd, msg, wparam, lparam)
+    if msg == WM_COMMAND:
+        cid = wparam & 0xFFFF
+        win.on_command(cid)
+        return 0
     if msg == WM_LBUTTONDOWN:
         win.on_mouse_down()
         return 0
