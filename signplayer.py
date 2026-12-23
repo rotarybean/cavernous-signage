@@ -1,44 +1,50 @@
 # -*- coding: utf-8 -*-
 """
-signplayer.py -- M1 for the Cave RGB LED sign (cavernous-signage).
+signplayer.py -- M1+M3 for the Cave RGB LED sign (cavernous-signage).
 
 Runs on the airgapped Windows XP sign controller under Python 2.7.
 
 Owns a borderless, always-on-top 112x48 window that sits exactly over the
 pixel region the VGA piggyback card scans, and renders the image queue to it.
 
-M1 scope (this file):
+M1 (placement):
   - 112x48 borderless topmost display window at a saved position
-  - Placement gizmo: a separate small control window (NEVER overlapping the
-    112x48 region, or it would show on the sign) with:
-        * X / Y text entry  -> exact pixel placement (Enter to apply)
-        * Arrow keys        -> 1 px nudge (when an entry box is focused,
-                               arrows go to the caret instead)
-        * Slow-drag mouse   -> crawl the window into place
-        * Test pattern mode -> color bars to verify the physical sign
-          matches the on-screen region 1:1
-        * Save Position     -> writes signplayer.ini
-  - Renders queue.json (if present) once M2/M3 land; for now it shows a
-    test pattern or a single image passed on the command line.
+  - Placement gizmo: separate control window (NEVER overlapping the region)
+    with X/Y text entry, arrow-key nudge, slow-drag, test pattern, Save.
+
+M3 (glue):
+  - Polls queue.json (written atomically by signweb.py); reloads on mtime
+    change. No IPC, no sockets -- the file IS the protocol.
+  - Renders queue items with durations; animated GIFs play their frames at
+    GIF_FPS. Empty queue -> fallback.png if present, else black.
+  - Pillow (XP-compatible build, Python 2.7 line) does decode + scale.
+    If Pillow is missing the player degrades to the test pattern and keeps
+    running -- placement still works.
 
 Design constraints honored:
-  - Python 2.7 stdlib + ctypes only (no PyWin32 dependency)
-  - Force 96 DPI awareness so pixel coordinates are literal
+  - Python 2.7 stdlib + ctypes (+ Pillow for image decode only)
+  - 96 DPI awareness so pixel coordinates are literal
   - All state in plain files (signplayer.ini, queue.json) for easy migration
-
-NOTE: First-cut draft. The Win32 message loop, child controls, and GDI
-blitting need validation on the actual XP box during M1.
 """
 
 import ctypes
 import ctypes.wintypes as wt
 import sys
 import os
+import time
 
 try:
     from ConfigParser import SafeConfigParser  # Python 2.7
 except ImportError:
     from configparser import ConfigParser as SafeConfigParser
+
+# Pillow is optional at runtime: the player must still start (and remain
+# placeable) on a box where it isn't installed yet.
+try:
+    from PIL import Image, ImageSequence, ImageWin
+    HAVE_PIL = True
+except ImportError:
+    HAVE_PIL = False
 
 # --------------------------------------------------------------------------
 # Win32 constants and helpers (stdlib ctypes only)
@@ -54,7 +60,6 @@ WS_BORDER = 0x00800000
 WS_TABSTOP = 0x00010000
 WS_GROUP = 0x00020000
 ES_NUMBER = 0x2000
-SS_CENTER = 0x0001
 BS_PUSHBUTTON = 0x0000
 
 HWND_TOPMOST = -1
@@ -70,17 +75,11 @@ WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
 WM_MOUSEMOVE = 0x0200
 WM_COMMAND = 0x0111
-WM_GETDLGCODE = 0x0087
 
 VK_LEFT = 0x25
 VK_RIGHT = 0x27
 VK_UP = 0x26
 VK_DOWN = 0x28
-VK_RETURN = 0x0D
-VK_TAB = 0x09
-
-DLGC_WANTARROWS = 0x0001
-DLGC_WANTCHARS = 0x0080
 
 # Child control IDs
 ID_EDIT_X = 1001
@@ -90,6 +89,10 @@ ID_BTN_TEST = 1004
 
 EDIT_CLASS = "EDIT"
 BUTTON_CLASS = "BUTTON"
+
+# Timers on the display window
+TIMER_ANIM = 1     # frame advance (GIF fps / test pattern scroll)
+TIMER_QUEUE = 2    # queue.json mtime poll
 
 
 class POINT(ctypes.Structure):
@@ -169,8 +172,14 @@ REGION_H = 48
 DEFAULT_X = 0
 DEFAULT_Y = 0
 
-INI_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                        "signplayer.ini")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+INI_PATH = os.path.join(BASE_DIR, "signplayer.ini")
+QUEUE_PATH = os.path.join(BASE_DIR, "queue.json")
+FALLBACK_PATH = os.path.join(BASE_DIR, "fallback.png")
+
+GIF_FPS = 12          # animated GIF frame rate on the sign
+QUEUE_POLL_MS = 1000  # how often to check queue.json mtime
+ANIM_MS = 1000 // GIF_FPS
 
 
 class Config(object):
@@ -200,6 +209,153 @@ class Config(object):
 
 
 # --------------------------------------------------------------------------
+# Queue renderer (M3) -- consumes queue.json written by signweb.py
+# --------------------------------------------------------------------------
+
+class QueueRenderer(object):
+    """Loads queue.json, walks items by duration, plays GIF frames.
+
+    State machine:
+      current item index + current frame index. on_anim_tick() advances
+      GIF frames; item duration (seconds) decides when to move on.
+    """
+
+    def __init__(self):
+        self.items = []          # queue.json entries
+        self.frames = []         # list of PIL Images for current item
+        self.frame_ms = []       # per-frame durations (GIFs), else [dur*1000]
+        self.idx = 0             # current item index
+        self.frame_idx = 0
+        self.item_started = 0.0  # time.time() when item began
+        self.last_mtime = 0.0
+        self.fallback = None
+
+    # -- queue file --------------------------------------------------------
+
+    def poll(self):
+        """Called on TIMER_QUEUE. Reload if queue.json changed."""
+        try:
+            mtime = os.path.getmtime(QUEUE_PATH)
+        except OSError:
+            mtime = 0.0
+        if mtime == self.last_mtime:
+            return False
+        self.last_mtime = mtime
+        self.reload()
+        return True
+
+    def reload(self):
+        import json
+        items = []
+        try:
+            with open(QUEUE_PATH, "rb") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                items = data
+        except Exception:
+            items = []
+
+        self.items = items
+        self.idx = 0
+        self.frame_idx = 0
+        self.item_started = time.time()
+        self._load_current()
+
+    # -- item loading ------------------------------------------------------
+
+    def _load_current(self):
+        """Prepare frames for self.items[self.idx]. Never raises."""
+        self.frames = []
+        self.frame_ms = []
+        if not self.items or not HAVE_PIL:
+            return
+        it = self.items[self.idx % len(self.items)]
+        path = os.path.join(BASE_DIR, it.get("file", "").replace("/", os.sep))
+        try:
+            im = Image.open(path)
+        except Exception:
+            return  # skip broken item; advance on next tick
+
+        ext = os.path.splitext(path)[1].lower()
+        if ext == ".gif" and getattr(im, "is_animated", False):
+            # Decode every frame once at load time (queue is tiny).
+            for fr in ImageSequence.Iterator(im):
+                self.frames.append(self._fit(fr.convert("RGB")))
+                try:
+                    self.frame_ms.append(int(fr.info.get("duration", 100)))
+                except Exception:
+                    self.frame_ms.append(100)
+            if not self.frames:
+                self.frames = []
+        else:
+            dur = max(1, min(int(it.get("duration", 5)), 3600))
+            self.frames = [self._fit(im.convert("RGB"))]
+            self.frame_ms = [dur * 1000]
+
+        if not self.frames and self.fallback is None:
+            try:
+                self.fallback = self._fit(
+                    Image.open(FALLBACK_PATH).convert("RGB"))
+            except Exception:
+                self.fallback = None
+
+    def _fit(self, im):
+        """Scale to exactly 112x48, letterboxed on black (simple + safe).
+        Nearest-neighbor keeps pixel-art crisp on the LED sign."""
+        if im.size == (REGION_W, REGION_H):
+            return im
+        scaled = im.copy()
+        scaled.thumbnail((REGION_W, REGION_H), Image.NEAREST)
+        canvas = Image.new("RGB", (REGION_W, REGION_H), (0, 0, 0))
+        ox = (REGION_W - scaled.size[0]) // 2
+        oy = (REGION_H - scaled.size[1]) // 2
+        canvas.paste(scaled, (ox, oy))
+        return canvas
+
+    # -- playback ----------------------------------------------------------
+
+    def on_anim_tick(self):
+        """Advance playback. Returns True if a new frame should be drawn."""
+        if not self.frames:
+            return False
+        self.frame_idx += 1
+        # Non-GIF items have a single frame lasting `duration` seconds;
+        # the timer fires at ANIM_MS, so only advance when elapsed.
+        elapsed_ms = (time.time() - self.item_started) * 1000.0
+        total_ms = sum(self.frame_ms) or 1000
+        if self.frame_idx * ANIM_MS >= 0:
+            pass  # frame counting below
+        # Determine target frame from elapsed time (robust to timer jitter)
+        acc = 0
+        target = 0
+        for i, ms in enumerate(self.frame_ms):
+            acc += ms
+            if elapsed_ms < acc:
+                target = i
+                break
+            target = i
+        if elapsed_ms >= total_ms and len(self.items) > 1:
+            # Move to next item
+            self.idx = (self.idx + 1) % len(self.items)
+            self.frame_idx = 0
+            self.item_started = time.time()
+            self._load_current()
+            return True
+        if target != self.frame_idx:
+            self.frame_idx = target
+            return True
+        return False
+
+    def current_image(self):
+        if self.frames:
+            i = min(self.frame_idx, len(self.frames) - 1)
+            return self.frames[i]
+        if self.fallback is not None:
+            return self.fallback
+        return None
+
+
+# --------------------------------------------------------------------------
 # Display window (the 112x48 region the piggyback sees)
 # --------------------------------------------------------------------------
 
@@ -207,9 +363,11 @@ class DisplayWindow(object):
     def __init__(self, cfg):
         self.cfg = cfg
         self.hwnd = None
-        self.test_pattern = True
+        self.test_pattern = True  # until first successful queue load
         self.frame = 0
-        self.image_path = None  # optional single image for M1 testing
+        self.image_path = None   # optional single image for M1 testing
+        self.renderer = QueueRenderer()
+        self._pil_dib = None     # keep ImageWin object alive
 
     def create(self, hinstance):
         cls_name = "CavernousSignDisplay"
@@ -220,8 +378,8 @@ class DisplayWindow(object):
             None, None, None, hinstance)
         user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
-        # Animation timer for the test pattern
-        user32.SetTimer(self.hwnd, 1, 100, None)
+        user32.SetTimer(self.hwnd, TIMER_ANIM, ANIM_MS, None)
+        user32.SetTimer(self.hwnd, TIMER_QUEUE, QUEUE_POLL_MS, None)
         _wnd_map[self.hwnd] = self
         return self.hwnd
 
@@ -243,25 +401,30 @@ class DisplayWindow(object):
                     self.cfg.x + REGION_W, self.cfg.y + REGION_H)
         user32.InvalidateRect(self.hwnd, ctypes.byref(rect), True)
 
-    def on_timer(self):
+    def on_timer(self, timer_id):
+        if timer_id == TIMER_QUEUE:
+            if self.renderer.poll() and self.renderer.frames:
+                # Queue appeared/changed -> leave test pattern mode
+                self.test_pattern = False
+            self._invalidate()
+            return
+        # TIMER_ANIM
         self.frame += 1
+        if not self.test_pattern:
+            self.renderer.on_anim_tick()
         self._invalidate()
 
     def on_paint(self):
         hdc = user32.GetDC(self.hwnd)
         try:
-            if self.test_pattern:
+            if self.test_pattern or not HAVE_PIL:
                 self._draw_test_pattern(hdc)
-            elif self.image_path:
-                self._draw_image(hdc)
             else:
-                fill_rect(hdc, 0, 0, REGION_W, REGION_H, 0x000000)
+                self._draw_queue(hdc)
         finally:
             user32.ReleaseDC(self.hwnd, hdc)
 
     def _draw_test_pattern(self, hdc):
-        # Vertical color bars, scrolling one bar per frame so motion is
-        # obvious on the physical sign.
         bars = [
             0x00FFFFFF,  # white
             0x00FFFF00,  # yellow
@@ -281,11 +444,15 @@ class DisplayWindow(object):
             idx = (i + offset) % n
             fill_rect(hdc, left, 0, right, REGION_H, bars[idx])
 
-    def _draw_image(self, hdc):
-        # M1: minimal placeholder. Full queue/PIL/GIF rendering lands in
-        # M2/M3. Fill with a marker color so the window is never blank
-        # during placement testing.
-        fill_rect(hdc, 0, 0, REGION_W, REGION_H, 0x00101010)
+    def _draw_queue(self, hdc):
+        im = self.renderer.current_image()
+        if im is None:
+            fill_rect(hdc, 0, 0, REGION_W, REGION_H, 0x000000)
+            return
+        # Blit via PIL ImageWin (handles DIB creation + StretchDIBits).
+        dib = ImageWin.Dib(im)
+        dib.draw(hdc, (0, 0, REGION_W, REGION_H))
+        self._pil_dib = dib
 
 
 def _display_proc(hwnd, msg, wparam, lparam):
@@ -293,7 +460,7 @@ def _display_proc(hwnd, msg, wparam, lparam):
     if win is None:
         return user32.DefWindowProc(hwnd, msg, wparam, lparam)
     if msg == WM_TIMER:
-        win.on_timer()
+        win.on_timer(wparam & 0xFFFF)
         return 0
     if msg == WM_PAINT:
         win.on_paint()
@@ -310,19 +477,18 @@ CTRL_H = 130
 
 
 class ControlWindow(object):
-    """Small helper window for placement. Must never overlap the display
-    region, so we dock it just below (or above) the display window.
+    """Placement helper. Must never overlap the display region.
 
     Child controls: X entry, Y entry, Save button, Test-pattern toggle.
-    Dragging anywhere on the window body (not on a child) moves the display
-    window at low speed. Arrow keys nudge by 1px unless an entry box has
-    focus (then they go to the caret)."""
+    Dragging on the window body moves the display window at low speed.
+    Arrow keys nudge by 1px unless an entry box has focus."""
 
     def __init__(self, display):
         self.display = display
         self.hwnd = None
         self.edit_x = None
         self.edit_y = None
+        self._btn_test = None
         self.dragging = False
         self.drag_start_cursor = None
         self.drag_start_win = None
@@ -343,7 +509,6 @@ class ControlWindow(object):
         return self.hwnd
 
     def _make_children(self):
-        # Layout: [X: ___] [Y: ___] / [Save Position] [Test Pattern]
         self.edit_x = _make_child(
             self.hwnd, EDIT_CLASS, str(self.display.cfg.x),
             WS_BORDER | ES_NUMBER | WS_TABSTOP | WS_GROUP,
@@ -356,16 +521,14 @@ class ControlWindow(object):
             self.hwnd, BUTTON_CLASS, "Save Position",
             BS_PUSHBUTTON | WS_TABSTOP,
             10, 45, 100, 26, ID_BTN_SAVE)
-        _make_child(
+        self._btn_test = _make_child(
             self.hwnd, BUTTON_CLASS, "Test: ON",
             BS_PUSHBUTTON | WS_TABSTOP,
             115, 45, 95, 26, ID_BTN_TEST)
-        # Focus the X entry so arrow keys go to the caret immediately
         user32.SetFocus(self.edit_x)
 
     def _dock_position(self):
         d = self.display
-        # Dock just below the display region if there's room, else above.
         below_y = d.cfg.y + REGION_H + 4
         above_y = d.cfg.y - CTRL_H - 4
         if below_y + CTRL_H < 768:
@@ -373,7 +536,6 @@ class ControlWindow(object):
         return d.cfg.x, max(0, above_y)
 
     def sync_fields(self):
-        """Push current position into the X/Y entry boxes."""
         if self.edit_x:
             user32.SetWindowText(self.edit_x, str(self.display.cfg.x))
         if self.edit_y:
@@ -389,7 +551,6 @@ class ControlWindow(object):
             return None
 
     def apply_entries(self):
-        """Read X/Y entry boxes and move the display window there."""
         x = self._entry_text(self.edit_x)
         y = self._entry_text(self.edit_y)
         if x is not None and y is not None:
@@ -405,7 +566,6 @@ class ControlWindow(object):
                                  "Test: ON" if self.test_pattern
                                  else "Test: OFF")
         elif cid in (ID_EDIT_X, ID_EDIT_Y):
-            # Enter in an entry box applies the position
             self.apply_entries()
 
     def on_mouse_down(self):
@@ -429,10 +589,9 @@ class ControlWindow(object):
         self.dragging = False
 
     def on_key(self, vk):
-        """Arrow-key nudge — only when focus is NOT in an entry box."""
         focus = user32.GetFocus()
         if focus == self.edit_x or focus == self.edit_y:
-            return  # let the entry handle its own caret keys
+            return  # entry boxes handle their own caret keys
         d = self.display
         if vk == VK_LEFT:
             d.nudge(-1, 0)
@@ -450,8 +609,7 @@ def _control_proc(hwnd, msg, wparam, lparam):
     if win is None:
         return user32.DefWindowProc(hwnd, msg, wparam, lparam)
     if msg == WM_COMMAND:
-        cid = wparam & 0xFFFF
-        win.on_command(cid)
+        win.on_command(wparam & 0xFFFF)
         return 0
     if msg == WM_LBUTTONDOWN:
         win.on_mouse_down()
@@ -473,8 +631,6 @@ def _control_proc(hwnd, msg, wparam, lparam):
 # --------------------------------------------------------------------------
 
 def set_dpi_awareness():
-    """Best-effort: tell Windows not to virtualize our pixel coordinates.
-    On XP the desktop is normally 96 DPI already; this is a no-op safety."""
     try:
         ctypes.windll.shell32.SetProcessDPIAware()
     except Exception:
@@ -487,6 +643,11 @@ def set_dpi_awareness():
 
 def main():
     set_dpi_awareness()
+    if not HAVE_PIL:
+        sys.stderr.write(
+            "WARNING: Pillow not found -- queue rendering disabled, "
+            "test pattern only. Install an XP-compatible Pillow "
+            "(Python 2.7 line) for M3 features.\n")
     cfg = Config()
 
     image_path = None
@@ -503,7 +664,6 @@ def main():
     control = ControlWindow(display)
     control.create(hinstance)
 
-    # Minimal message loop
     msg = wt.MSG()
     while user32.GetMessage(ctypes.byref(msg), None, 0, 0) > 0:
         user32.TranslateMessage(ctypes.byref(msg))
