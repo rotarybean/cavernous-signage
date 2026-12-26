@@ -1,0 +1,62 @@
+CAVERNOUS SIGNAGE - XP BOX DEPLOYMENT KIT
+==========================================
+
+WHAT'S IN THIS FOLDER
+---------------------
+signplayer.py   M1+M3 player (112x48 window, placement gizmo, queue renderer)
+signweb.py      M2 LAN web server (upload/delete/duration queue on :8080)
+README.md       project readme
+
+PREREQS ON THE XP BOX
+---------------------
+1. Python 2.7 installed (check: Start > Run > cmd > python --version)
+   - If missing, carry over python-2.7.msi from python.org (Windows x86
+     installer, runs fine on XP SP2/SP3).
+2. Pillow (XP-compatible, Python 2.7 line -- Pillow 6.x or earlier has
+   win32 wheels; newer versions drop XP/Py2.7).
+   - On an internet-connected machine, download:
+       pip download "pillow<7" --only-binary=:all: \
+         --python-version 27 --platform win32 -d .
+     ...or grab the wheel manually from PyPI (Pillow 6.2.2, cp27-cp27m-win32).
+   - Copy the .whl here, then on the XP box:
+       python -m pip install <wheel>.whl   (or rename to .zip and unpack
+       into C:\Python27\Lib\site-packages if pip is unavailable)
+   - NOTE: signplayer.py runs WITHOUT Pillow (test pattern only), so you
+     can shake out placement before solving the Pillow problem.
+
+INSTALL STEPS ON THE XP BOX
+---------------------------
+1. Make a folder, e.g. C:\signage
+2. Copy signplayer.py and signweb.py there.
+3. Optional: drop a fallback.png (any image, will be letterboxed to
+   112x48) in the same folder for the empty-queue display.
+
+RUN ORDER
+---------
+1. python C:\signage\signplayer.py
+   - A 112x48 window appears with a scrolling color-bar test pattern.
+   - Use the control window below it: X/Y boxes for exact position,
+     arrow keys for 1px nudges, drag for slow placement.
+   - Verify on the PHYSICAL SIGN that the color bars match the on-screen
+     window 1:1 (this confirms native 112x48 vs downsampled capture).
+   - Click "Save Position" -> writes signplayer.ini.
+
+2. python C:\signage\signweb.py
+   - From any machine on the LAN: http://192.168.1.212:8080
+   - Upload a PNG/JPG/GIF, set duration, watch the sign update within
+     ~1 second (player polls queue.json mtime).
+
+AUTOSTART (M4, after shakeout works)
+------------------------------------
+- Start > Programs > Startup: shortcuts to both scripts, OR
+- Registry: HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run
+    SignPlayer = "C:\Python27\python.exe" "C:\signage\signplayer.py"
+    SignWeb    = "C:\Python27\python.exe" "C:\signage\signweb.py"
+- Disable screensaver + monitor power-off (display properties) so the
+  sign never goes dark.
+
+AIRGAP NOTE
+-----------
+The box is configured static-IP / no-gateway / no-DNS. It can only be
+reached from its own subnet (192.168.1.x). All of this software is
+LAN-local; nothing here phones home.
