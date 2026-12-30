@@ -297,7 +297,7 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
 
 
 # --------------------------------------------------------------------------
-# Single-page UI (ancient-browser-friendly: no JS frameworks, no fetch)
+# Single-page UI (XHR-based; no frameworks, works on modern browsers)
 # --------------------------------------------------------------------------
 
 _PAGE = """<!DOCTYPE html>
@@ -316,6 +316,7 @@ _PAGE = """<!DOCTYPE html>
   td, th { border-bottom: 1px solid #333; padding: 4px 6px; text-align: left; }
   img { max-height: 48px; image-rendering: pixelated; }
   .del { color: #f66; cursor: pointer; }
+  #upmsg { margin-left: 8px; color: #8f8; }
 </style>
 </head>
 <body>
@@ -323,11 +324,12 @@ _PAGE = """<!DOCTYPE html>
 
 <div class="box">
   <b>Upload image</b> (PNG/JPG/GIF, max 4MB)<br><br>
-  <form method="post" action="/upload" enctype="multipart/form-data">
+  <form id="upform" onsubmit="return doUpload();">
     <input type="file" name="file"><br><br>
     Duration (sec): <input type="number" name="duration" value="5"
       min="1" max="3600" style="width:5em">
     &nbsp;<button type="submit">Upload</button>
+    <span id="upmsg"></span>
   </form>
 </div>
 
@@ -339,9 +341,37 @@ _PAGE = """<!DOCTYPE html>
 </div>
 
 <script>
+function doUpload() {
+  var f = document.getElementById("upform");
+  var msg = document.getElementById("upmsg");
+  var fileInput = f.elements["file"];
+  if (!fileInput.files || !fileInput.files.length) {
+    msg.innerHTML = "choose a file";
+    return false;
+  }
+  msg.innerHTML = "uploading...";
+  var fd = new FormData();
+  fd.append("file", fileInput.files[0]);
+  fd.append("duration", f.elements["duration"].value || 5);
+  var x = new XMLHttpRequest();
+  x.open("POST", "/upload", true);
+  x.onreadystatechange = function() {
+    if (x.readyState != 4) return;
+    if (x.status == 200) {
+      msg.innerHTML = "uploaded";
+      f.reset();
+      refresh();
+    } else {
+      msg.innerHTML = "FAILED (" + x.status + "): " +
+        (x.responseText || "").substring(0, 100);
+    }
+  };
+  x.send(fd);
+  return false;
+}
+
 function refresh() {
-  var x = window.XMLHttpRequest ? new XMLHttpRequest() : null;
-  if (!x) return;
+  var x = new XMLHttpRequest();
   x.onreadystatechange = function() {
     if (x.readyState != 4) return;
     if (x.status != 200) return;
@@ -358,7 +388,23 @@ function refresh() {
       im.src = '/media/' + it.file.replace('media/', '');
       c0.appendChild(im);
       r.insertCell(1).innerHTML = it.file;
-      r.insertCell(2).innerHTML = it.duration;
+      // Editable duration: number input + save button (POST /config).
+      var c2 = r.insertCell(2);
+      var di = document.createElement("input");
+      di.type = "number"; di.value = it.duration; di.min = 1; di.max = 3600;
+      di.style.width = "4em"; di.id = "dur_" + it.id;
+      c2.appendChild(di);
+      var sb = document.createElement("button");
+      sb.innerHTML = "save";
+      sb.onclick = (function(id){ return function(){
+        var v = document.getElementById("dur_" + id).value;
+        var y = new XMLHttpRequest();
+        y.open("POST", "/config", true);
+        y.setRequestHeader("Content-Type", "application/json");
+        y.onreadystatechange = function(){ if (y.readyState == 4) refresh(); };
+        y.send(JSON.stringify({id: id, duration: parseInt(v, 10)}));
+      }; })(it.id);
+      c2.appendChild(sb);
       var c3 = r.insertCell(3);
       var d = document.createElement('span');
       d.className = 'del';
