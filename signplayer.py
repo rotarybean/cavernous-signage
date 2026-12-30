@@ -94,6 +94,18 @@ BUTTON_CLASS = "BUTTON"
 TIMER_ANIM = 1     # frame advance (GIF fps / test pattern scroll)
 TIMER_QUEUE = 2    # queue.json mtime poll
 
+# Win32 type shorthands. NOTE: ctypes.wintypes only defines some of these
+# depending on Python point release; define our own so we never depend on
+# what the module happens to expose (fixes HICON/HCURSOR/HBRUSH/LPCSTR
+# AttributeError on some 2.7 builds).
+HANDLE = ctypes.c_void_p
+HINSTANCE = HANDLE
+HICON = HANDLE
+HCURSOR = HANDLE
+HBRUSH = HANDLE
+LPCSTR = ctypes.c_char_p
+ATOM = wt.WORD
+
 
 class POINT(ctypes.Structure):
     _fields_ = [("x", wt.LONG), ("y", wt.LONG)]
@@ -104,6 +116,17 @@ class RECT(ctypes.Structure):
                 ("right", wt.LONG), ("bottom", wt.LONG)]
 
 
+class MSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", HANDLE),
+        ("message", wt.UINT),
+        ("wParam", wt.WPARAM),
+        ("lParam", wt.LPARAM),
+        ("time", wt.DWORD),
+        ("pt", POINT),
+    ]
+
+
 class WNDCLASSEX(ctypes.Structure):
     _fields_ = [
         ("cbSize", wt.UINT),
@@ -111,13 +134,13 @@ class WNDCLASSEX(ctypes.Structure):
         ("lpfnWndProc", ctypes.c_void_p),
         ("cbClsExtra", ctypes.c_int),
         ("cbWndExtra", ctypes.c_int),
-        ("hInstance", wt.HINSTANCE),
-        ("hIcon", wt.HICON),
-        ("hCursor", wt.HCURSOR),
-        ("hbrBackground", wt.HBRUSH),
-        ("lpszMenuName", wt.LPCSTR),
-        ("lpszClassName", wt.LPCSTR),
-        ("hIconSm", wt.HICON),
+        ("hInstance", HINSTANCE),
+        ("hIcon", HICON),
+        ("hCursor", HCURSOR),
+        ("hbrBackground", HBRUSH),
+        ("lpszMenuName", LPCSTR),
+        ("lpszClassName", LPCSTR),
+        ("hIconSm", HICON),
     ]
 
 
@@ -318,13 +341,15 @@ class QueueRenderer(object):
         """Advance playback. Returns True if a new frame should be drawn."""
         if not self.frames:
             return False
-        self.frame_idx += 1
-        # Non-GIF items have a single frame lasting `duration` seconds;
-        # the timer fires at ANIM_MS, so only advance when elapsed.
         elapsed_ms = (time.time() - self.item_started) * 1000.0
         total_ms = sum(self.frame_ms) or 1000
-        if self.frame_idx * ANIM_MS >= 0:
-            pass  # frame counting below
+        if elapsed_ms >= total_ms and len(self.items) > 1:
+            # Move to next item
+            self.idx = (self.idx + 1) % len(self.items)
+            self.frame_idx = 0
+            self.item_started = time.time()
+            self._load_current()
+            return True
         # Determine target frame from elapsed time (robust to timer jitter)
         acc = 0
         target = 0
@@ -334,13 +359,6 @@ class QueueRenderer(object):
                 target = i
                 break
             target = i
-        if elapsed_ms >= total_ms and len(self.items) > 1:
-            # Move to next item
-            self.idx = (self.idx + 1) % len(self.items)
-            self.frame_idx = 0
-            self.item_started = time.time()
-            self._load_current()
-            return True
         if target != self.frame_idx:
             self.frame_idx = target
             return True
@@ -664,7 +682,7 @@ def main():
     control = ControlWindow(display)
     control.create(hinstance)
 
-    msg = wt.MSG()
+    msg = MSG()
     while user32.GetMessage(ctypes.byref(msg), None, 0, 0) > 0:
         user32.TranslateMessage(ctypes.byref(msg))
         user32.DispatchMessage(ctypes.byref(msg))
