@@ -164,12 +164,22 @@ def fill_rect(hdc, left, top, right, bottom, colorref):
 
 _wnd_map = {}  # hwnd -> handler object
 
+# Real window-proc callback type. ctypes.cast() cannot wrap a raw Python
+# callable (ArgumentError: wrong type) -- must use WINFUNCTYPE, and keep a
+# global reference so the callback object is never GC'd while Windows still
+# holds the pointer.
+WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_long, HANDLE, wt.UINT,
+                             wt.WPARAM, wt.LPARAM)
+_callbacks = []
+
 
 def _register(hinstance, name, proc):
     wc = WNDCLASSEX()
     wc.cbSize = ctypes.sizeof(WNDCLASSEX)
     wc.style = 0
-    wc.lpfnWndProc = ctypes.cast(proc, ctypes.c_void_p)
+    cb = WNDPROC(proc)
+    _callbacks.append(cb)
+    wc.lpfnWndProc = cb
     wc.cbClsExtra = 0
     wc.cbWndExtra = 0
     wc.hInstance = hinstance
