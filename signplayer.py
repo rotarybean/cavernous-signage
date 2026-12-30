@@ -7,6 +7,9 @@ Runs on the airgapped Windows XP sign controller under Python 2.7.
 Owns a borderless, always-on-top 112x48 window that sits exactly over the
 pixel region the VGA piggyback card scans, and renders the image queue to it.
 
+Capture region (confirmed from old SignEnd config): X=128, Y=80, 112x48,
+native (not downsampled).
+
 M1 (placement):
   - 112x48 borderless topmost display window at a saved position
   - Placement gizmo: separate control window (NEVER overlapping the region)
@@ -192,8 +195,9 @@ def _make_child(parent, cls, text, style, x, y, w, h, cid):
 REGION_W = 112
 REGION_H = 48
 
-DEFAULT_X = 0
-DEFAULT_Y = 0
+# Confirmed capture region origin from old SignEnd config (Signsize.ini).
+DEFAULT_X = 128
+DEFAULT_Y = 80
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 INI_PATH = os.path.join(BASE_DIR, "signplayer.ini")
@@ -673,7 +677,11 @@ def main():
     if args:
         image_path = args[0]
 
-    hinstance = ctypes.windll.kernel32.GetModuleHandle(None)
+    # HINSTANCE for RegisterClassEx/CreateWindowEx. GetModuleHandle(NULL)
+    # is the textbook call, but some minimal ctypes builds don't resolve it
+    # from kernel32; LoadLibrary("user32") is equivalent for our purposes
+    # (a valid module handle) and always resolves.
+    hinstance = ctypes.windll.kernel32.LoadLibrary("user32")
 
     display = DisplayWindow(cfg)
     display.image_path = image_path
