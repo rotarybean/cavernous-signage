@@ -26,7 +26,7 @@ M3 (glue):
 
 Design constraints honored:
   - Python 2.7 stdlib + ctypes (+ Pillow for image decode only)
-  - 96 DPI awareness so pixel coordinates are literal
+  - XP does no DPI virtualization, so pixel coordinates are literal
   - All state in plain files (signplayer.ini, queue.json) for easy migration
 """
 
@@ -79,6 +79,10 @@ WM_LBUTTONUP = 0x0202
 WM_MOUSEMOVE = 0x0200
 WM_COMMAND = 0x0111
 
+EN_KILLFOCUS = 0x0200
+COLOR_BTNFACE = 15
+IDC_ARROW = 32512
+
 VK_LEFT = 0x25
 VK_RIGHT = 0x27
 VK_UP = 0x26
@@ -130,11 +134,16 @@ class MSG(ctypes.Structure):
     ]
 
 
+# Window-proc callback type (stdcall). LRESULT is a long on 32-bit XP.
+WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_long, HANDLE, wt.UINT,
+                             wt.WPARAM, wt.LPARAM)
+
+
 class WNDCLASSEX(ctypes.Structure):
     _fields_ = [
         ("cbSize", wt.UINT),
         ("style", wt.UINT),
-        ("lpfnWndProc", ctypes.c_void_p),
+        ("lpfnWndProc", WNDPROC),
         ("cbClsExtra", ctypes.c_int),
         ("cbWndExtra", ctypes.c_int),
         ("hInstance", HINSTANCE),
@@ -147,6 +156,29 @@ class WNDCLASSEX(ctypes.Structure):
     ]
 
 
+class PAINTSTRUCT(ctypes.Structure):
+    _fields_ = [("hdc", HANDLE), ("fErase", wt.BOOL), ("rcPaint", RECT),
+                ("fRestore", wt.BOOL), ("fIncUpdate", wt.BOOL),
+                ("rgbReserved", ctypes.c_byte * 32)]
+
+
+# Declare the real export names (note the "A" suffix) and their types, so
+# handles and style bits are never guessed at by ctypes.
+def _proto(fn, restype, *argtypes):
+    fn.restype = restype
+    fn.argtypes = list(argtypes)
+
+
+_proto(user32.RegisterClassExA, ATOM, ctypes.POINTER(WNDCLASSEX))
+_proto(user32.CreateWindowExA, HANDLE, wt.DWORD, LPCSTR, LPCSTR, wt.DWORD,
+       ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+       HANDLE, HANDLE, HINSTANCE, ctypes.c_void_p)
+_proto(user32.DefWindowProcA, ctypes.c_long,
+       HANDLE, wt.UINT, wt.WPARAM, wt.LPARAM)
+_proto(ctypes.windll.kernel32.GetModuleHandleA, HINSTANCE, LPCSTR)
+_proto(user32.LoadCursorA, HCURSOR, HINSTANCE, ctypes.c_void_p)
+
+
 def get_cursor_pos():
     pt = POINT()
     user32.GetCursorPos(ctypes.byref(pt))
@@ -156,24 +188,17 @@ def get_cursor_pos():
 def fill_rect(hdc, left, top, right, bottom, colorref):
     """Fill a rectangle with a solid color (0x00BBGGRR) via GDI."""
     brush = gdi32.CreateSolidBrush(wt.DWORD(colorref))
-    old = gdi32.SelectObject(hdc, brush)
-    gdi32.Rectangle(hdc, left, top, right, bottom)
-    gdi32.SelectObject(hdc, old)
+    rect = RECT(left, top, right, bottom)
+    user32.FillRect(hdc, ctypes.byref(rect), brush)
     gdi32.DeleteObject(brush)
 
 
 _wnd_map = {}  # hwnd -> handler object
 
-# Real window-proc callback type. ctypes.cast() cannot wrap a raw Python
-# callable (ArgumentError: wrong type) -- must use WINFUNCTYPE, and keep a
-# global reference so the callback object is never GC'd while Windows still
-# holds the pointer.
-WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_long, HANDLE, wt.UINT,
-                             wt.WPARAM, wt.LPARAM)
 _callbacks = []
 
 
-def _register(hinstance, name, proc):
+def _register(hinstance, name, proc, background=None):
     wc = WNDCLASSEX()
     wc.cbSize = ctypes.sizeof(WNDCLASSEX)
     wc.style = 0
@@ -184,18 +209,19 @@ def _register(hinstance, name, proc):
     wc.cbWndExtra = 0
     wc.hInstance = hinstance
     wc.hIcon = None
-    wc.hCursor = None
-    wc.hbrBackground = None
+    wc.hCursor = user32.LoadCursorA(None, IDC_ARROW)
+    wc.hbrBackground = background
     wc.lpszMenuName = None
     wc.lpszClassName = name
     wc.hIconSm = None
-    user32.RegisterClassEx(ctypes.byref(wc))
+    if not user32.RegisterClassExA(ctypes.byref(wc)):
+        raise ctypes.WinError()
 
 
 def _make_child(parent, cls, text, style, x, y, w, h, cid):
-    return user32.CreateWindowEx(
+    return user32.CreateWindowExA(
         0, cls, text, style | WS_CHILD | WS_VISIBLE,
-        x, y, w, h, parent, None, None, None)
+        x, y, w, h, parent, cid, None, None)
 
 
 # --------------------------------------------------------------------------
@@ -304,7 +330,15 @@ class QueueRenderer(object):
         """Prepare frames for self.items[self.idx]. Never raises."""
         self.frames = []
         self.frame_ms = []
-        if not self.items or not HAVE_PIL:
+        if not HAVE_PIL:
+            return
+        if self.fallback is None:
+            try:
+                self.fallback = self._fit(
+                    Image.open(FALLBACK_PATH).convert("RGB"))
+            except Exception:
+                pass
+        if not self.items:
             return
         it = self.items[self.idx % len(self.items)]
         path = os.path.join(BASE_DIR, it.get("file", "").replace("/", os.sep))
@@ -328,13 +362,6 @@ class QueueRenderer(object):
             dur = max(1, min(int(it.get("duration", 5)), 3600))
             self.frames = [self._fit(im.convert("RGB"))]
             self.frame_ms = [dur * 1000]
-
-        if not self.frames and self.fallback is None:
-            try:
-                self.fallback = self._fit(
-                    Image.open(FALLBACK_PATH).convert("RGB"))
-            except Exception:
-                self.fallback = None
 
     def _fit(self, im):
         """Scale to exactly 112x48, letterboxed on black (simple + safe).
@@ -364,6 +391,7 @@ class QueueRenderer(object):
             self.item_started = time.time()
             self._load_current()
             return True
+        elapsed_ms %= total_ms  # single item: loop it
         # Determine target frame from elapsed time (robust to timer jitter)
         acc = 0
         target = 0
@@ -404,7 +432,7 @@ class DisplayWindow(object):
     def create(self, hinstance):
         cls_name = "CavernousSignDisplay"
         _register(hinstance, cls_name, _display_proc)
-        self.hwnd = user32.CreateWindowEx(
+        self.hwnd = user32.CreateWindowExA(
             0, cls_name, "", WS_POPUP | WS_VISIBLE,
             self.cfg.x, self.cfg.y, REGION_W, REGION_H,
             None, None, None, hinstance)
@@ -429,9 +457,7 @@ class DisplayWindow(object):
         self._invalidate()
 
     def _invalidate(self):
-        rect = RECT(self.cfg.x, self.cfg.y,
-                    self.cfg.x + REGION_W, self.cfg.y + REGION_H)
-        user32.InvalidateRect(self.hwnd, ctypes.byref(rect), True)
+        user32.InvalidateRect(self.hwnd, None, False)
 
     def on_timer(self, timer_id):
         if timer_id == TIMER_QUEUE:
@@ -447,14 +473,15 @@ class DisplayWindow(object):
         self._invalidate()
 
     def on_paint(self):
-        hdc = user32.GetDC(self.hwnd)
+        ps = PAINTSTRUCT()
+        hdc = user32.BeginPaint(self.hwnd, ctypes.byref(ps))
         try:
             if self.test_pattern or not HAVE_PIL:
                 self._draw_test_pattern(hdc)
             else:
                 self._draw_queue(hdc)
         finally:
-            user32.ReleaseDC(self.hwnd, hdc)
+            user32.EndPaint(self.hwnd, ctypes.byref(ps))
 
     def _draw_test_pattern(self, hdc):
         bars = [
@@ -488,16 +515,19 @@ class DisplayWindow(object):
 
 
 def _display_proc(hwnd, msg, wparam, lparam):
+    if msg == WM_DESTROY:
+        user32.PostQuitMessage(0)
+        return 0
     win = _wnd_map.get(hwnd)
     if win is None:
-        return user32.DefWindowProc(hwnd, msg, wparam, lparam)
+        return user32.DefWindowProcA(hwnd, msg, wparam, lparam)
     if msg == WM_TIMER:
         win.on_timer(wparam & 0xFFFF)
         return 0
     if msg == WM_PAINT:
         win.on_paint()
         return 0
-    return user32.DefWindowProc(hwnd, msg, wparam, lparam)
+    return user32.DefWindowProcA(hwnd, msg, wparam, lparam)
 
 
 # --------------------------------------------------------------------------
@@ -528,9 +558,9 @@ class ControlWindow(object):
 
     def create(self, hinstance):
         cls_name = "CavernousSignControl"
-        _register(hinstance, cls_name, _control_proc)
+        _register(hinstance, cls_name, _control_proc, COLOR_BTNFACE + 1)
         cx, cy = self._dock_position()
-        self.hwnd = user32.CreateWindowEx(
+        self.hwnd = user32.CreateWindowExA(
             0, cls_name, "Sign Placement", WS_POPUP | WS_VISIBLE,
             cx, cy, CTRL_W, CTRL_H, None, None, None, hinstance)
         user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
@@ -569,14 +599,14 @@ class ControlWindow(object):
 
     def sync_fields(self):
         if self.edit_x:
-            user32.SetWindowText(self.edit_x, str(self.display.cfg.x))
+            user32.SetWindowTextA(self.edit_x, str(self.display.cfg.x))
         if self.edit_y:
-            user32.SetWindowText(self.edit_y, str(self.display.cfg.y))
+            user32.SetWindowTextA(self.edit_y, str(self.display.cfg.y))
 
     def _entry_text(self, hwnd):
-        n = user32.GetWindowTextLength(hwnd) + 1
+        n = user32.GetWindowTextLengthA(hwnd) + 1
         buf = ctypes.create_string_buffer(n)
-        user32.GetWindowText(hwnd, buf, n)
+        user32.GetWindowTextA(hwnd, buf, n)
         try:
             return int(buf.value)
         except ValueError:
@@ -588,19 +618,22 @@ class ControlWindow(object):
         if x is not None and y is not None:
             self.display.move_to(x, y)
 
-    def on_command(self, cid):
+    def on_command(self, cid, code):
         if cid == ID_BTN_SAVE:
+            self.apply_entries()
             self.display.cfg.save()
         elif cid == ID_BTN_TEST:
             self.test_pattern = not self.test_pattern
             self.display.set_test_pattern(self.test_pattern)
-            user32.SetWindowText(self._btn_test,
+            user32.SetWindowTextA(self._btn_test,
                                  "Test: ON" if self.test_pattern
                                  else "Test: OFF")
-        elif cid in (ID_EDIT_X, ID_EDIT_Y):
+        elif cid in (ID_EDIT_X, ID_EDIT_Y) and code == EN_KILLFOCUS:
             self.apply_entries()
 
     def on_mouse_down(self):
+        user32.SetFocus(self.hwnd)
+        user32.SetCapture(self.hwnd)
         self.dragging = True
         self.drag_start_cursor = get_cursor_pos()
         self.drag_start_win = (self.display.cfg.x, self.display.cfg.y)
@@ -618,6 +651,7 @@ class ControlWindow(object):
         self.sync_fields()
 
     def on_mouse_up(self):
+        user32.ReleaseCapture()
         self.dragging = False
 
     def on_key(self, vk):
@@ -637,11 +671,14 @@ class ControlWindow(object):
 
 
 def _control_proc(hwnd, msg, wparam, lparam):
+    if msg == WM_DESTROY:
+        user32.PostQuitMessage(0)
+        return 0
     win = _wnd_map.get(hwnd)
     if win is None:
-        return user32.DefWindowProc(hwnd, msg, wparam, lparam)
+        return user32.DefWindowProcA(hwnd, msg, wparam, lparam)
     if msg == WM_COMMAND:
-        win.on_command(wparam & 0xFFFF)
+        win.on_command(wparam & 0xFFFF, (wparam >> 16) & 0xFFFF)
         return 0
     if msg == WM_LBUTTONDOWN:
         win.on_mouse_down()
@@ -655,78 +692,7 @@ def _control_proc(hwnd, msg, wparam, lparam):
     if msg == WM_KEYDOWN:
         win.on_key(wparam & 0xFF)
         return 0
-    return user32.DefWindowProc(hwnd, msg, wparam, lparam)
-
-
-# --------------------------------------------------------------------------
-# 96 DPI awareness
-# --------------------------------------------------------------------------
-
-def set_dpi_awareness():
-    try:
-        ctypes.windll.shell32.SetProcessDPIAware()
-    except Exception:
-        pass
-
-
-# --------------------------------------------------------------------------
-# HINSTANCE resolution
-# --------------------------------------------------------------------------
-
-def _get_hinstance():
-    """Get a valid module handle for RegisterClassEx/CreateWindowEx.
-
-    The textbook call is GetModuleHandle(NULL), but this XP box's Python
-    2.7 build fails to resolve several kernel32 exports through ctypes'
-    lazy windll attribute lookup (GetModuleHandle AND LoadLibrary both
-    came back 'not found'). Strategy: try the A/W/plain LoadLibrary
-    variants, then GetModuleHandleW/A, then fall back to the handle of an
-    already-loaded DLL we know ctypes can reach (user32 itself), which is
-    a perfectly valid HINSTANCE for window creation."""
-    k32 = ctypes.windll.kernel32
-
-    # 1) LoadLibrary variants (A/W suffixed names may not be aliased).
-    for name, arg in (("LoadLibraryA", "user32"),
-                      ("LoadLibraryW", u"user32"),
-                      ("LoadLibrary", "user32")):
-        try:
-            fn = getattr(k32, name)
-        except Exception:
-            continue
-        try:
-            h = fn(arg)
-        except Exception:
-            continue
-        if h:
-            return h
-
-    # 2) GetModuleHandle variants (NULL handle = this process's exe).
-    for name, arg in (("GetModuleHandleW", None),
-                      ("GetModuleHandleA", None),
-                      ("GetModuleHandle", None)):
-        try:
-            fn = getattr(k32, name)
-        except Exception:
-            continue
-        try:
-            h = fn(arg)
-        except Exception:
-            continue
-        if h is not None:
-            return h
-
-    # 3) Last resort: cast the loaded user32 DLL object itself. ctypes
-    #    WinDLL objects expose the module handle via _handle on some
-    #    builds; if that fails, 1 is a safe non-zero placeholder for
-    #    RegisterClassEx on XP (the value only matters for resource
-    #    lookup, which we don't use -- no icons, no menus).
-    try:
-        h = ctypes.windll.user32._handle
-        if h:
-            return h
-    except Exception:
-        pass
-    return 1
+    return user32.DefWindowProcA(hwnd, msg, wparam, lparam)
 
 
 # --------------------------------------------------------------------------
@@ -734,7 +700,6 @@ def _get_hinstance():
 # --------------------------------------------------------------------------
 
 def main():
-    set_dpi_awareness()
     if not HAVE_PIL:
         sys.stderr.write(
             "WARNING: Pillow not found -- queue rendering disabled, "
@@ -747,7 +712,7 @@ def main():
     if args:
         image_path = args[0]
 
-    hinstance = _get_hinstance()
+    hinstance = ctypes.windll.kernel32.GetModuleHandleA(None)
 
     display = DisplayWindow(cfg)
     display.image_path = image_path
@@ -757,9 +722,9 @@ def main():
     control.create(hinstance)
 
     msg = MSG()
-    while user32.GetMessage(ctypes.byref(msg), None, 0, 0) > 0:
+    while user32.GetMessageA(ctypes.byref(msg), None, 0, 0) > 0:
         user32.TranslateMessage(ctypes.byref(msg))
-        user32.DispatchMessage(ctypes.byref(msg))
+        user32.DispatchMessageA(ctypes.byref(msg))
 
 
 if __name__ == "__main__":
