@@ -351,7 +351,8 @@ function refresh() {
       var r = t.insertRow(-1);
       var c0 = r.insertCell(0);
       var im = document.createElement('img');
-      im.src = '/' + it.file;
+      // it.file is "media/<fname>"; the HTTP route is /media/<fname>.
+      im.src = '/media/' + it.file.replace('media/', '');
       c0.appendChild(im);
       r.insertCell(1).innerHTML = it.file;
       r.insertCell(2).innerHTML = it.duration;
