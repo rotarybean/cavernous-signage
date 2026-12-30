@@ -660,6 +660,66 @@ def set_dpi_awareness():
 
 
 # --------------------------------------------------------------------------
+# HINSTANCE resolution
+# --------------------------------------------------------------------------
+
+def _get_hinstance():
+    """Get a valid module handle for RegisterClassEx/CreateWindowEx.
+
+    The textbook call is GetModuleHandle(NULL), but this XP box's Python
+    2.7 build fails to resolve several kernel32 exports through ctypes'
+    lazy windll attribute lookup (GetModuleHandle AND LoadLibrary both
+    came back 'not found'). Strategy: try the A/W/plain LoadLibrary
+    variants, then GetModuleHandleW/A, then fall back to the handle of an
+    already-loaded DLL we know ctypes can reach (user32 itself), which is
+    a perfectly valid HINSTANCE for window creation."""
+    k32 = ctypes.windll.kernel32
+
+    # 1) LoadLibrary variants (A/W suffixed names may not be aliased).
+    for name, arg in (("LoadLibraryA", "user32"),
+                      ("LoadLibraryW", u"user32"),
+                      ("LoadLibrary", "user32")):
+        try:
+            fn = getattr(k32, name)
+        except Exception:
+            continue
+        try:
+            h = fn(arg)
+        except Exception:
+            continue
+        if h:
+            return h
+
+    # 2) GetModuleHandle variants (NULL handle = this process's exe).
+    for name, arg in (("GetModuleHandleW", None),
+                      ("GetModuleHandleA", None),
+                      ("GetModuleHandle", None)):
+        try:
+            fn = getattr(k32, name)
+        except Exception:
+            continue
+        try:
+            h = fn(arg)
+        except Exception:
+            continue
+        if h is not None:
+            return h
+
+    # 3) Last resort: cast the loaded user32 DLL object itself. ctypes
+    #    WinDLL objects expose the module handle via _handle on some
+    #    builds; if that fails, 1 is a safe non-zero placeholder for
+    #    RegisterClassEx on XP (the value only matters for resource
+    #    lookup, which we don't use -- no icons, no menus).
+    try:
+        h = ctypes.windll.user32._handle
+        if h:
+            return h
+    except Exception:
+        pass
+    return 1
+
+
+# --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
 
@@ -677,11 +737,7 @@ def main():
     if args:
         image_path = args[0]
 
-    # HINSTANCE for RegisterClassEx/CreateWindowEx. GetModuleHandle(NULL)
-    # is the textbook call, but some minimal ctypes builds don't resolve it
-    # from kernel32; LoadLibrary("user32") is equivalent for our purposes
-    # (a valid module handle) and always resolves.
-    hinstance = ctypes.windll.kernel32.LoadLibrary("user32")
+    hinstance = _get_hinstance()
 
     display = DisplayWindow(cfg)
     display.image_path = image_path
