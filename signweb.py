@@ -111,7 +111,10 @@ class SignHandler(BaseHTTPRequestHandler):
     # -- helpers ----------------------------------------------------------
 
     def _send(self, code, body, ctype="text/html; charset=utf-8"):
-        if isinstance(body, str):
+        # NOTE: in Python 2, str IS bytes -- only unicode bodies need
+        # encoding. isinstance(body, str) would wrongly catch binary image
+        # data and try to ASCII-decode it (UnicodeDecodeError on 0x89 = PNG).
+        if isinstance(body, unicode):
             body = body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
